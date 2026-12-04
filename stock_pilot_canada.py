@@ -1,4 +1,5 @@
 
+
 """
 STOCK PILOT — Canadian stock scanner
 Uses Yahoo Finance 1-minute intraday quotes.
@@ -13,7 +14,6 @@ from streamlit_autorefresh import st_autorefresh
 
 st.set_page_config(page_title="STOCK PILOT", page_icon="📈", layout="wide")
 
-# Refresh dashboard every 30 seconds.
 st_autorefresh(interval=30_000, key="stock_pilot_live_refresh")
 
 UNIVERSE = {
@@ -69,7 +69,6 @@ def rsi(series, period=14):
 @st.cache_data(ttl=25, show_spinner=False)
 def get_live_quotes(tickers):
     """Fetch latest available 1-minute Yahoo Finance intraday bars."""
-
     quotes = {}
 
     try:
@@ -132,7 +131,6 @@ def get_live_quotes(tickers):
 @st.cache_data(ttl=900, show_spinner=False)
 def get_prices(tickers):
     """Fetch daily historical data for technical indicators."""
-
     raw = yf.download(
         tickers=list(tickers),
         period="9mo",
@@ -224,6 +222,24 @@ def check_stock(
         else price * 0.03
     )
 
+    # BUY ENTRY:
+    # Previous 20 completed daily candles' highest high,
+    # plus a 0.1 ATR buffer to define a breakout level.
+    prior_highs = frame["High"].shift(1).rolling(20).max()
+    resistance = float(prior_highs.iloc[-1])
+
+    entry_price = resistance + (0.1 * move)
+
+    # Stop and target are calculated from the entry price,
+    # not from the current market price.
+    stop_price = max(0.01, entry_price - (2 * move))
+    target_price = entry_price + (3 * move)
+
+    if price >= entry_price:
+        entry_status = "TRIGGER REACHED — VERIFY"
+    else:
+        entry_status = "WAIT FOR ENTRY PRICE"
+
     average_volume = float(
         volume.rolling(20).mean().iloc[-1]
     )
@@ -259,8 +275,8 @@ def check_stock(
     elif score >= 4 and price > avg50 and rsi_now < 70:
         action = "BUY CANDIDATE"
         meaning = (
-            "It passed most of the checks. "
-            "Research further before buying."
+            "It passed most checks. Watch the buy entry "
+            "level and research further before buying."
         )
 
     elif score <= 1:
@@ -277,31 +293,26 @@ def check_stock(
             "Wait and check again later."
         )
 
-    stop_price = max(0.01, price - (2 * move))
-    target_price = price + (3 * move)
-
     risk_dollars = cash * (risk_pct / 100)
     max_dollars = cash * (max_position_pct / 100)
 
-    risk_per_share = max(price - stop_price, 0.01)
+    risk_per_share = max(entry_price - stop_price, 0.01)
 
     units_for_risk = risk_dollars / risk_per_share
-    units_for_budget = max_dollars / price
+    units_for_budget = max_dollars / entry_price
 
     units = max(
         0.0,
         min(units_for_risk, units_for_budget),
     )
 
-    position_cost = units * price
+    position_cost = units * entry_price
     estimated_loss = units * risk_per_share
 
     if units <= 0:
         affordability = "No amount fits the current limits"
-
     elif units >= 1:
         affordability = f"{units:.3f} shares"
-
     else:
         affordability = f"{units:.3f} of a share"
 
@@ -335,6 +346,9 @@ def check_stock(
         ) if live_quote else "UNAVAILABLE",
         "Action": action,
         "Checks passed": f"{score}/5",
+        "Entry": entry_price,
+        "Entry status": entry_status,
+        "Resistance": resistance,
         "Shares": units,
         "Share estimate": affordability,
         "Stop": stop_price,
@@ -453,7 +467,6 @@ if not rows:
 
 data = pd.DataFrame(rows)
 
-# Only show stocks priced at or below $100 CAD.
 MAX_STOCK_PRICE = 100.00
 
 data = data[
@@ -520,6 +533,8 @@ simple_table = data[
         "Stock",
         "Ticker",
         "Price",
+        "Entry",
+        "Entry status",
         "Quote status",
         "Quote time",
         "Action",
@@ -532,7 +547,11 @@ simple_table = data[
 
 st.dataframe(
     simple_table.style.format(
-        {"Price": "${:.2f}"}
+        {
+            "Price": "${:.2f}",
+            "Entry": "${:.2f}",
+            "Position cost": "${:.2f}",
+        }
     ),
     use_container_width=True,
     hide_index=True,
@@ -540,6 +559,8 @@ st.dataframe(
         "Stock": "Company",
         "Ticker": "Code",
         "Price": "Current quote (CAD)",
+        "Entry": "BUY ENTRY (CAD)",
+        "Entry status": "Entry status",
         "Quote status": "Quote freshness",
         "Quote time": "Last quote time",
         "Action": "What to do",
@@ -582,12 +603,10 @@ if action == "BUY CANDIDATE":
     st.success(
         f"**{action}** — {picked['Meaning']}"
     )
-
 elif action == "WAIT":
     st.info(
         f"**{action}** — {picked['Meaning']}"
     )
-
 else:
     st.warning(
         f"**{action}** — {picked['Meaning']}"
@@ -619,40 +638,71 @@ st.caption(
 )
 
 
-if float(picked["Position cost"]) <= 0:
+st.markdown("#### Your buy setup")
+
+e1, e2, e3 = st.columns(3)
+
+e1.metric(
+    "BUY ENTRY PRICE",
+    f"${picked['Entry']:.2f} CAD",
+)
+
+e2.metric(
+    "Current price",
+    f"${picked['Price']:.2f} CAD",
+)
+
+e3.metric(
+    "Entry status",
+    picked["Entry status"],
+)
+
+st.caption(
+    f"Recent resistance: ${picked['Resistance']:.2f} CAD. "
+    "The entry is set slightly above the previous 20-session high."
+)
+
+
+if picked["Price"] >= picked["Entry"]:
     st.warning(
-        "No amount fits your current limits."
+        "The price has reached or passed the entry trigger. "
+        "Don't chase it automatically. Check the chart and "
+        "confirm the breakout before considering a trade."
     )
-
 else:
-    st.write(
-        f"**Estimated amount to invest: "
-        f"${picked['Position cost']:.2f} CAD**"
-    )
-
-    st.write(
-        f"**Estimated shares: "
-        f"{picked['Shares']:.4f}**"
-    )
-
-    st.write(
-        f"**Estimated loss at stop: "
-        f"${picked['Estimated loss']:.2f} CAD**"
-    )
-
-    st.caption(
-        "Only buy fractional shares if Wealthsimple "
-        "confirms fractional orders are available."
+    st.info(
+        f"Watch for a move to ${picked['Entry']:.2f} CAD. "
+        "The price is currently below the entry trigger."
     )
 
 
-st.markdown("#### Prices to keep an eye on")
+st.write(
+    f"**Estimated position cost at entry: "
+    f"${picked['Position cost']:.2f} CAD**"
+)
+
+st.write(
+    f"**Estimated shares: {picked['Shares']:.4f}**"
+)
+
+st.write(
+    f"**Estimated loss at stop: "
+    f"${picked['Estimated loss']:.2f} CAD**"
+)
+
+st.caption(
+    "Share amounts are estimates. Confirm fractional-share "
+    "availability with Wealthsimple before placing an order."
+)
+
+
+st.markdown("#### Stop and target guideposts")
 
 q1, q2, q3 = st.columns(3)
 
 q1.metric(
-    "Current price",
-    f"${picked['Price']:.2f}",
+    "Buy entry",
+    f"${picked['Entry']:.2f}",
 )
 
 q2.metric(
@@ -666,8 +716,9 @@ q3.metric(
 )
 
 st.caption(
-    "Stop and target are rough estimates, "
-    "not guaranteed prices."
+    "The stop is estimated at 2 ATR below entry and the target "
+    "at 3 ATR above entry. These are planning levels, not "
+    "guaranteed execution prices."
 )
 
 
@@ -690,9 +741,12 @@ st.divider()
 with st.expander("A few things to know"):
     st.write(
         "- The scanner checks five things about recent price movement.\n"
+        "- BUY ENTRY is based on the previous 20 daily highs plus "
+        "a small ATR buffer.\n"
+        "- A reached entry is not an automatic buy signal.\n"
         "- Current quotes come from Yahoo Finance 1-minute bars.\n"
         "- The dashboard refreshes about every 30 seconds.\n"
-        "- This is near-real-time data, not tick-by-tick trading data.\n"
+        "- This is not a tick-by-tick exchange feed.\n"
         "- RSI, moving averages, and the chart use daily history.\n"
         "- It does not read every company announcement.\n"
         "- It does not connect to Wealthsimple or place trades.\n"
