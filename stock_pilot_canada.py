@@ -120,14 +120,20 @@ def check_stock(ticker, frame, cash, max_position_pct, risk_pct):
     risk_dollars = cash * (risk_pct / 100)
     max_dollars = cash * (max_position_pct / 100)
     risk_per_share = max(price - stop_price, 0.01)
-    shares_for_risk = math.floor(risk_dollars / risk_per_share)
-    shares_for_budget = math.floor(max_dollars / price)
-    shares = max(0, min(shares_for_risk, shares_for_budget))
+    # Fractional-share estimate: size the position by both the account limit
+    # and the planned loss if price reaches the estimated stop.
+    units_for_risk = risk_dollars / risk_per_share
+    units_for_budget = max_dollars / price
+    units = max(0.0, min(units_for_risk, units_for_budget))
+    position_cost = units * price
+    estimated_loss = units * risk_per_share
 
-    if shares == 0:
-        affordability = "No whole share fits"
+    if units <= 0:
+        affordability = "No amount fits the current limits"
+    elif units >= 1:
+        affordability = f"{units:.3f} shares"
     else:
-        affordability = f"{shares} share" + ("" if shares == 1 else "s")
+        affordability = f"{units:.3f} of a share"
 
     simple_checks = [("✓ " if passed else "✗ ") + label for label, passed in checks]
     return {
@@ -137,11 +143,12 @@ def check_stock(ticker, frame, cash, max_position_pct, risk_pct):
         "Price": price,
         "Action": action,
         "Checks passed": f"{score}/5",
-        "Shares": shares,
+        "Shares": units,
         "Share estimate": affordability,
         "Stop": stop_price,
         "Target": target_price,
-        "Position cost": shares * price,
+        "Position cost": position_cost,
+        "Estimated loss": estimated_loss,
         "Meaning": meaning,
         "Checks": simple_checks,
     }
@@ -198,7 +205,7 @@ if buy_count:
 else:
     st.info("Nothing passed enough checks today. That's okay. Don't force a buy. Check again later.")
 
-simple_table = data[["Stock", "Ticker", "Price", "Action", "Checks passed", "Share estimate"]].copy()
+simple_table = data[["Stock", "Ticker", "Price", "Action", "Checks passed", "Share estimate", "Position cost"]].copy()
 st.dataframe(
     simple_table.style.format({"Price": "${:.2f}"}),
     use_container_width=True,
@@ -209,11 +216,12 @@ st.dataframe(
         "Price": "Latest close",
         "Action": "What to do",
         "Checks passed": "Checks passed",
-        "Share estimate": "What fits your limit",
+        "Share estimate": "Estimated amount of a share",
+        "Position cost": "Estimated dollars to invest",
     },
 )
 
-st.caption("BUY CANDIDATE means 'look closer', not 'buy automatically'. WAIT means wait. SELL CHECK means review a stock you already own. SKIP means leave it alone.")
+st.caption("BUY CANDIDATE means 'look closer', not 'buy automatically'. WAIT means wait. SELL CHECK means review a stock you already own. SKIP means leave it alone. Dollar amounts include fractional-share estimates where supported by your broker.")
 
 st.divider()
 st.subheader("Look at one stock")
@@ -236,15 +244,15 @@ else:
 p1, p2, p3 = st.columns(3)
 p1.metric("Latest closing price", f"${picked['Price']:.2f} CAD")
 p2.metric("Checks passed", picked["Checks passed"])
-p3.metric("Shares that fit", str(int(picked["Shares"])))
+p3.metric("Estimated amount", picked["Share estimate"])
 
-if int(picked["Shares"]) == 0:
-    st.warning(
-        f"One full share costs more than your ${cash * max_position_pct / 100:,.0f} limit, "
-        "or it does not fit the amount you are willing to risk. Skip it at this account size."
-    )
+if float(picked["Position cost"]) <= 0:
+    st.warning("No amount fits your current limits. Leave this one alone for now.")
 else:
-    st.write(f"Estimated cost for {int(picked['Shares'])} share(s): **${picked['Position cost']:.2f} CAD**")
+    st.write(f"**Estimated amount to invest: ${picked['Position cost']:.2f} CAD**")
+    st.write(f"Estimated amount you would own: **{picked['Shares']:.4f} shares**")
+    st.write(f"Estimated loss if it reaches the stop: **${picked['Estimated loss']:.2f} CAD**")
+    st.caption("This is a sizing estimate. Only buy a fraction if Wealthsimple confirms fractional orders are available for this stock.")
 
 st.markdown("#### Prices to keep an eye on")
 q1, q2, q3 = st.columns(3)
@@ -267,7 +275,7 @@ with st.expander("A few things to know"):
         "- It uses the latest daily closing price Yahoo Finance provides. It may be delayed.\n"
         "- It does not read every company announcement or know what will happen tomorrow.\n"
         "- It does not connect to Wealthsimple or place orders. You make any trade yourself.\n"
-        "- It only counts whole shares. If Wealthsimple offers fractional shares for a stock, the app may show zero even though a fraction could be bought.\n"
+        "- It estimates fractional shares so expensive stocks can still fit your dollar limit. Wealthsimple only allows fractions on eligible stocks, so check the order screen before buying.\n"
         "- The stop and target are estimates, not guaranteed prices."
     )
 
