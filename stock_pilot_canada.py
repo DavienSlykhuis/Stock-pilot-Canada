@@ -1,8 +1,8 @@
 
 """
 STOCK PILOT — Canadian stock scanner
-Only scans stocks priced at or below $100 CAD per share.
-Whole shares only. Research tool; does not place trades.
+Uses Yahoo Finance 1-minute intraday quotes.
+Research tool only. It does not connect to Wealthsimple or place trades.
 """
 
 import math
@@ -13,9 +13,8 @@ from streamlit_autorefresh import st_autorefresh
 
 st.set_page_config(page_title="STOCK PILOT", page_icon="📈", layout="wide")
 
-st_autorefresh(interval=30_000, key="stock_pilot_auto_refresh")
-
-MAX_SHARE_PRICE = 100.00
+# Refresh dashboard every 30 seconds.
+st_autorefresh(interval=30_000, key="stock_pilot_live_refresh")
 
 UNIVERSE = {
     "Energy": ["CNQ.TO", "SU.TO", "CVE.TO", "IMO.TO", "WCP.TO"],
@@ -67,8 +66,73 @@ def rsi(series, period=14):
     return 100 - (100 / (1 + relative))
 
 
+@st.cache_data(ttl=25, show_spinner=False)
+def get_live_quotes(tickers):
+    """Fetch latest available 1-minute Yahoo Finance intraday bars."""
+
+    quotes = {}
+
+    try:
+        raw = yf.download(
+            tickers=list(tickers),
+            period="1d",
+            interval="1m",
+            auto_adjust=False,
+            group_by="ticker",
+            progress=False,
+            threads=True,
+            prepost=False,
+        )
+    except Exception:
+        return quotes
+
+    if raw is None or raw.empty:
+        return quotes
+
+    for ticker in tickers:
+        try:
+            if isinstance(raw.columns, pd.MultiIndex):
+                frame = raw[ticker].copy()
+            else:
+                frame = raw.copy()
+
+            frame = frame.dropna(subset=["Close"])
+
+            if frame.empty:
+                continue
+
+            last = frame.iloc[-1]
+            stamp = pd.Timestamp(frame.index[-1])
+
+            if stamp.tzinfo is None:
+                stamp = stamp.tz_localize("America/Toronto")
+
+            stamp_utc = stamp.tz_convert("UTC")
+
+            age_seconds = max(
+                0,
+                (
+                    pd.Timestamp.now(tz="UTC") - stamp_utc
+                ).total_seconds(),
+            )
+
+            quotes[ticker] = {
+                "price": float(last["Close"]),
+                "timestamp": stamp,
+                "age_seconds": age_seconds,
+                "fresh": age_seconds <= 180,
+            }
+
+        except Exception:
+            continue
+
+    return quotes
+
+
 @st.cache_data(ttl=900, show_spinner=False)
 def get_prices(tickers):
+    """Fetch daily historical data for technical indicators."""
+
     raw = yf.download(
         tickers=list(tickers),
         period="9mo",
@@ -102,17 +166,18 @@ def get_prices(tickers):
     return found
 
 
-def check_stock(ticker, frame, cash, max_position_pct, risk_pct):
+def check_stock(
+    ticker,
+    frame,
+    cash,
+    max_position_pct,
+    risk_pct,
+    live_quote=None,
+):
     close = frame["Close"].dropna()
     volume = frame["Volume"].fillna(0)
 
     if len(close) < 55:
-        return None
-
-    price = float(close.iloc[-1])
-
-    # Hard filter: never include stocks over the maximum share price.
-    if price > MAX_SHARE_PRICE:
         return None
 
     average_20 = close.rolling(20).mean()
@@ -123,7 +188,10 @@ def check_stock(ticker, frame, cash, max_position_pct, risk_pct):
         close.ewm(span=12, adjust=False).mean()
         - close.ewm(span=26, adjust=False).mean()
     )
-    slow_line = fast_line.ewm(span=9, adjust=False).mean()
+
+    slow_line = fast_line.ewm(
+        span=9, adjust=False
+    ).mean()
 
     true_range = pd.concat(
         [
@@ -135,6 +203,14 @@ def check_stock(ticker, frame, cash, max_position_pct, risk_pct):
     ).max(axis=1)
 
     average_move = true_range.rolling(14).mean()
+
+    daily_close = float(close.iloc[-1])
+
+    price = (
+        float(live_quote["price"])
+        if live_quote
+        else daily_close
+    )
 
     avg20 = float(average_20.iloc[-1])
     avg50 = float(average_50.iloc[-1])
@@ -148,7 +224,10 @@ def check_stock(ticker, frame, cash, max_position_pct, risk_pct):
         else price * 0.03
     )
 
-    average_volume = float(volume.rolling(20).mean().iloc[-1])
+    average_volume = float(
+        volume.rolling(20).mean().iloc[-1]
+    )
+
     today_volume = float(volume.iloc[-1])
 
     volume_ratio = (
@@ -162,26 +241,41 @@ def check_stock(ticker, frame, cash, max_position_pct, risk_pct):
         ("Recent trend is moving up", avg20 > avg50),
         ("Price momentum is positive", fast_now > slow_now),
         ("Price is not running too hot", 45 <= rsi_now <= 68),
-        ("Trading activity is normal or stronger", volume_ratio >= 1.0),
+        (
+            "Trading activity is normal or stronger",
+            volume_ratio >= 1.0,
+        ),
     ]
 
     score = sum(1 for _, passed in checks if passed)
 
     if price < avg20 and fast_now < slow_now:
         action = "SELL CHECK"
-        meaning = "Price is weakening. Review it if you already own it."
+        meaning = (
+            "The price is weakening. If you own it, "
+            "review whether to sell."
+        )
 
     elif score >= 4 and price > avg50 and rsi_now < 70:
         action = "BUY CANDIDATE"
-        meaning = "It passed most checks. Research it before considering a trade."
+        meaning = (
+            "It passed most of the checks. "
+            "Research further before buying."
+        )
 
     elif score <= 1:
         action = "SKIP"
-        meaning = "Too many checks are failing. Leave it alone."
+        meaning = (
+            "Too many checks are failing. "
+            "Leave it alone for now."
+        )
 
     else:
         action = "WAIT"
-        meaning = "Not strong enough yet. Check again later."
+        meaning = (
+            "Not strong enough yet. "
+            "Wait and check again later."
+        )
 
     stop_price = max(0.01, price - (2 * move))
     target_price = price + (3 * move)
@@ -195,28 +289,21 @@ def check_stock(ticker, frame, cash, max_position_pct, risk_pct):
     units_for_budget = max_dollars / price
 
     units = max(
-        0,
-        math.floor(min(units_for_risk, units_for_budget))
+        0.0,
+        min(units_for_risk, units_for_budget),
     )
 
     position_cost = units * price
     estimated_loss = units * risk_per_share
 
     if units <= 0:
-        affordability = "0 whole shares fit your limits"
+        affordability = "No amount fits the current limits"
 
-        if action == "BUY CANDIDATE":
-            action = "SKIP"
-            meaning = (
-                "The chart checks passed, but one share exceeds "
-                "your risk or position limit. Skip it."
-            )
+    elif units >= 1:
+        affordability = f"{units:.3f} shares"
+
     else:
-        affordability = (
-            f"{units} whole share"
-            if units == 1
-            else f"{units} whole shares"
-        )
+        affordability = f"{units:.3f} of a share"
 
     simple_checks = [
         ("PASS: " if passed else "FAIL: ") + label
@@ -235,6 +322,17 @@ def check_stock(ticker, frame, cash, max_position_pct, risk_pct):
             "",
         ),
         "Price": price,
+        "Daily close": daily_close,
+        "Quote time": (
+            live_quote["timestamp"].strftime("%I:%M:%S %p ET")
+            if live_quote
+            else "Unavailable"
+        ),
+        "Quote status": (
+            "LIVE 1-MIN"
+            if live_quote["fresh"]
+            else "STALE"
+        ) if live_quote else "UNAVAILABLE",
         "Action": action,
         "Checks passed": f"{score}/5",
         "Shares": units,
@@ -248,23 +346,29 @@ def check_stock(ticker, frame, cash, max_position_pct, risk_pct):
     }
 
 
+# --------------------------------------------------
+# DASHBOARD
+# --------------------------------------------------
+
 st.title("📈 STOCK PILOT")
+
 st.caption(
-    "Canadian stock scanner • TSX stocks • CAD • Whole shares only"
+    "Canadian stock scanner • TSX stocks • CAD • "
+    "Maximum stock price: $100"
 )
 
 with st.sidebar:
     st.header("Your money")
 
     cash = st.number_input(
-        "Account balance (CAD)",
+        "How much money do you have? (CAD)",
         min_value=100.0,
         value=500.0,
         step=50.0,
     )
 
     max_position_pct = st.slider(
-        "Maximum amount in one stock",
+        "Most to put into one stock",
         5,
         40,
         20,
@@ -272,7 +376,7 @@ with st.sidebar:
     )
 
     risk_choice = st.selectbox(
-        "Risk level",
+        "How cautious should it be?",
         ["Careful", "Balanced", "Aggressive"],
         index=1,
     )
@@ -284,7 +388,7 @@ with st.sidebar:
     }[risk_choice]
 
     sectors = st.multiselect(
-        "Sectors to scan",
+        "Stocks to check",
         list(UNIVERSE.keys()),
         default=list(UNIVERSE.keys()),
     )
@@ -295,12 +399,15 @@ with st.sidebar:
     )
 
     st.caption(
-        f"Maximum share price: ${MAX_SHARE_PRICE:.2f} CAD. "
-        "Stocks above this price are excluded completely."
+        "Yahoo Finance 1-minute intraday quotes. "
+        "Dashboard refreshes about every 30 seconds. "
+        "This is not a tick-by-tick exchange feed."
     )
+
 
 if refresh:
     st.cache_data.clear()
+
 
 tickers = [
     ticker
@@ -309,11 +416,16 @@ tickers = [
 ]
 
 if not tickers:
-    st.info("Choose at least one sector in the menu.")
+    st.info("Choose at least one group of stocks.")
     st.stop()
 
-with st.spinner("Checking available daily stock prices..."):
+
+with st.spinner(
+    "Loading daily indicators and current intraday quotes..."
+):
     history = get_prices(tuple(tickers))
+    live_quotes = get_live_quotes(tuple(tickers))
+
 
 rows = []
 
@@ -324,19 +436,38 @@ for ticker, frame in history.items():
         cash,
         max_position_pct,
         risk_pct,
+        live_quotes.get(ticker),
     )
 
-    if result is not None:
+    if result:
         rows.append(result)
 
+
 if not rows:
-    st.warning(
-        "No stocks under $100 CAD per share were available "
-        "from the selected sectors, or price data did not load."
+    st.error(
+        "No stock prices came back. "
+        "Tap Check stocks again or try later."
     )
     st.stop()
 
+
 data = pd.DataFrame(rows)
+
+# Only show stocks priced at or below $100 CAD.
+MAX_STOCK_PRICE = 100.00
+
+data = data[
+    data["Price"] <= MAX_STOCK_PRICE
+].copy()
+
+
+if data.empty:
+    st.warning(
+        "No selected stocks are currently priced at "
+        "$100 CAD or less."
+    )
+    st.stop()
+
 
 data["Sort"] = data["Action"].map(ACTION_ORDER)
 
@@ -345,37 +476,52 @@ data = data.sort_values(
     ascending=[True, False],
 ).reset_index(drop=True)
 
+
 buy_count = int(
     (data["Action"] == "BUY CANDIDATE").sum()
 )
 
-max_dollars = cash * max_position_pct / 100
-
 c1, c2, c3 = st.columns(3)
 
-c1.metric("Account balance", f"${cash:,.2f} CAD")
-c2.metric("Maximum per stock", f"${max_dollars:,.2f} CAD")
-c3.metric("Buy candidates", buy_count)
+c1.metric(
+    "Money in your account",
+    f"${cash:,.0f} CAD",
+)
+
+c2.metric(
+    "Limit for one stock",
+    f"${cash * max_position_pct / 100:,.0f} CAD",
+)
+
+c3.metric(
+    "Stocks worth a closer look",
+    buy_count,
+)
+
 
 st.divider()
+
 st.subheader("What should I look at?")
 
 if buy_count:
     st.success(
-        f"{buy_count} stock(s) passed most of the checks. "
-        "Research them before considering a trade."
+        f"{buy_count} stock(s) passed most checks. "
+        "Research them before buying."
     )
 else:
     st.info(
-        "Nothing passed enough checks today. "
+        "Nothing passed enough checks. "
         "Don't force a buy. Check again later."
     )
+
 
 simple_table = data[
     [
         "Stock",
         "Ticker",
         "Price",
+        "Quote status",
+        "Quote time",
         "Action",
         "Checks passed",
         "Share estimate",
@@ -383,25 +529,36 @@ simple_table = data[
     ]
 ].copy()
 
+
 st.dataframe(
     simple_table.style.format(
-        {
-            "Price": "${:.2f}",
-            "Position cost": "${:.2f}",
-        }
+        {"Price": "${:.2f}"}
     ),
     use_container_width=True,
     hide_index=True,
+    column_config={
+        "Stock": "Company",
+        "Ticker": "Code",
+        "Price": "Current quote (CAD)",
+        "Quote status": "Quote freshness",
+        "Quote time": "Last quote time",
+        "Action": "What to do",
+        "Checks passed": "Checks passed",
+        "Share estimate": "Estimated amount of a share",
+        "Position cost": "Estimated dollars to invest",
+    },
 )
 
+
 st.caption(
-    "Only stocks priced at or below $100 CAD appear here. "
-    "BUY CANDIDATE means research further, not buy automatically. "
+    "BUY CANDIDATE means look closer, not buy automatically. "
     "WAIT means wait. SELL CHECK means review a stock you own. "
     "SKIP means leave it alone."
 )
 
+
 st.divider()
+
 st.subheader("Look at one stock")
 
 choice = st.selectbox(
@@ -412,23 +569,35 @@ choice = st.selectbox(
     ),
 )
 
-picked = data[data["Ticker"] == choice].iloc[0]
+picked = data[
+    data["Ticker"] == choice
+].iloc[0]
+
 
 st.markdown(f"### {picked['Stock']}")
 
 action = picked["Action"]
 
 if action == "BUY CANDIDATE":
-    st.success(f"{action} — {picked['Meaning']}")
+    st.success(
+        f"**{action}** — {picked['Meaning']}"
+    )
+
 elif action == "WAIT":
-    st.info(f"{action} — {picked['Meaning']}")
+    st.info(
+        f"**{action}** — {picked['Meaning']}"
+    )
+
 else:
-    st.warning(f"{action} — {picked['Meaning']}")
+    st.warning(
+        f"**{action}** — {picked['Meaning']}"
+    )
+
 
 p1, p2, p3 = st.columns(3)
 
 p1.metric(
-    "Latest closing price",
+    "Current quote",
     f"${picked['Price']:.2f} CAD",
 )
 
@@ -442,10 +611,19 @@ p3.metric(
     picked["Share estimate"],
 )
 
+
+st.caption(
+    f"Quote status: {picked['Quote status']} • "
+    f"Last intraday bar: {picked['Quote time']} • "
+    f"Previous daily close: ${picked['Daily close']:.2f} CAD"
+)
+
+
 if float(picked["Position cost"]) <= 0:
     st.warning(
-        "No whole share fits your current risk and position limits."
+        "No amount fits your current limits."
     )
+
 else:
     st.write(
         f"**Estimated amount to invest: "
@@ -453,7 +631,8 @@ else:
     )
 
     st.write(
-        f"**Estimated shares: {int(picked['Shares'])}**"
+        f"**Estimated shares: "
+        f"{picked['Shares']:.4f}**"
     )
 
     st.write(
@@ -462,16 +641,17 @@ else:
     )
 
     st.caption(
-        "Sizing estimate only. Confirm the current quote and "
-        "order cost in Wealthsimple before making a decision."
+        "Only buy fractional shares if Wealthsimple "
+        "confirms fractional orders are available."
     )
+
 
 st.markdown("#### Prices to keep an eye on")
 
 q1, q2, q3 = st.columns(3)
 
 q1.metric(
-    "Latest close",
+    "Current price",
     f"${picked['Price']:.2f}",
 )
 
@@ -486,13 +666,16 @@ q3.metric(
 )
 
 st.caption(
-    "Stop and target are rough estimates, not guaranteed prices."
+    "Stop and target are rough estimates, "
+    "not guaranteed prices."
 )
+
 
 st.markdown("#### Why did it get this result?")
 
 for line in picked["Checks"]:
     st.write(line)
+
 
 st.subheader("Price over the last 3 months")
 
@@ -501,22 +684,26 @@ st.line_chart(
     height=220,
 )
 
-with st.expander("Important information"):
+
+st.divider()
+
+with st.expander("A few things to know"):
     st.write(
-        "- The scanner checks five basic price and momentum signals.\n"
-        "- Stocks over $100 CAD per share are excluded completely.\n"
-        "- It uses daily closing prices from Yahoo Finance, which "
-        "may be delayed or incomplete.\n"
-        "- It does not read every company announcement or predict "
-        "future prices.\n"
+        "- The scanner checks five things about recent price movement.\n"
+        "- Current quotes come from Yahoo Finance 1-minute bars.\n"
+        "- The dashboard refreshes about every 30 seconds.\n"
+        "- This is near-real-time data, not tick-by-tick trading data.\n"
+        "- RSI, moving averages, and the chart use daily history.\n"
+        "- It does not read every company announcement.\n"
         "- It does not connect to Wealthsimple or place trades.\n"
-        "- It uses whole shares only.\n"
-        "- The dashboard refreshes every 30 seconds, but price data "
-        "is cached for up to 15 minutes.\n"
-        "- A BUY CANDIDATE can still lose money."
+        "- Fractional-share estimates are not a guarantee that "
+        "Wealthsimple supports fractional orders for that stock.\n"
+        "- Stop and target prices are estimates, not guarantees."
     )
 
+
 st.caption(
-    "Research tool only. Check current prices, company news, "
-    "and order eligibility before making any trade."
+    "For research and learning. Verify current prices in "
+    "Wealthsimple before making any trading decision. "
+    "A BUY CANDIDATE can still lose money."
 )
