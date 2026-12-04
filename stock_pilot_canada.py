@@ -10,8 +10,13 @@ from datetime import datetime, timezone
 import pandas as pd
 import streamlit as st
 import yfinance as yf
+from streamlit_autorefresh import st_autorefresh
 
 st.set_page_config(page_title="STOCK PILOT", page_icon="📈", layout="wide")
+
+# Refresh the dashboard automatically. Price data is still daily data and is
+# cached separately to avoid repeatedly hitting Yahoo Finance every 30 seconds.
+refresh_count = st_autorefresh(interval=30_000, key="stock_pilot_auto_refresh")
 
 UNIVERSE = {
     "Energy": ["CNQ.TO", "SU.TO", "CVE.TO", "IMO.TO", "WCP.TO"],
@@ -120,20 +125,21 @@ def check_stock(ticker, frame, cash, max_position_pct, risk_pct):
     risk_dollars = cash * (risk_pct / 100)
     max_dollars = cash * (max_position_pct / 100)
     risk_per_share = max(price - stop_price, 0.01)
-    # Fractional-share estimate: size the position by both the account limit
-    # and the planned loss if price reaches the estimated stop.
+    # Whole-share sizing only: the Wealthsimple order ticket shown by the
+    # user rejects decimals for this ticker. Never round up beyond either cap.
     units_for_risk = risk_dollars / risk_per_share
     units_for_budget = max_dollars / price
-    units = max(0.0, min(units_for_risk, units_for_budget))
+    units = max(0, math.floor(min(units_for_risk, units_for_budget)))
     position_cost = units * price
     estimated_loss = units * risk_per_share
 
     if units <= 0:
-        affordability = "No amount fits the current limits"
-    elif units >= 1:
-        affordability = f"{units:.3f} shares"
+        affordability = "0 whole shares fit your limits"
+        if action == "BUY CANDIDATE":
+            action = "SKIP"
+            meaning = "The signal passed the chart checks, but even one whole share exceeds your position or risk limit. Skip it."
     else:
-        affordability = f"{units:.3f} of a share"
+        affordability = f"{units} whole share" if units == 1 else f"{units} whole shares"
 
     simple_checks = [("✓ " if passed else "✗ ") + label for label, passed in checks]
     return {
@@ -165,7 +171,7 @@ with st.sidebar:
     risk_pct = {"Careful": 0.5, "Balanced": 1.0, "Aggressive": 1.5}[risk_choice]
     sectors = st.multiselect("Stocks to check", list(UNIVERSE.keys()), default=list(UNIVERSE.keys()))
     refresh = st.button("Check stocks again", use_container_width=True)
-    st.caption("The scanner checks daily prices. It does not watch prices minute by minute.")
+    st.caption("Dashboard refreshes every 30 seconds. Price data is daily and cached for up to 15 minutes; this is not a live-price feed.")
 
 if refresh:
     st.cache_data.clear()
@@ -221,7 +227,7 @@ st.dataframe(
     },
 )
 
-st.caption("BUY CANDIDATE means 'look closer', not 'buy automatically'. WAIT means wait. SELL CHECK means review a stock you already own. SKIP means leave it alone. Dollar amounts include fractional-share estimates where supported by your broker.")
+st.caption("BUY CANDIDATE means 'look closer', not 'buy automatically'. WAIT means wait. SELL CHECK means review a stock you already own. SKIP means leave it alone. Position estimates use whole shares only and never round above your position or risk limits.")
 
 st.divider()
 st.subheader("Look at one stock")
@@ -250,9 +256,9 @@ if float(picked["Position cost"]) <= 0:
     st.warning("No amount fits your current limits. Leave this one alone for now.")
 else:
     st.write(f"**Estimated amount to invest: ${picked['Position cost']:.2f} CAD**")
-    st.write(f"Estimated amount you would own: **{picked['Shares']:.4f} shares**")
+    st.write(f"Estimated amount you would own: **{int(picked['Shares'])} whole shares**")
     st.write(f"Estimated loss if it reaches the stop: **${picked['Estimated loss']:.2f} CAD**")
-    st.caption("This is a sizing estimate. Only buy a fraction if Wealthsimple confirms fractional orders are available for this stock.")
+    st.caption("This is a sizing estimate based on the latest daily close. Confirm the live quote and order cost in Wealthsimple before making any decision.")
 
 st.markdown("#### Prices to keep an eye on")
 q1, q2, q3 = st.columns(3)
@@ -275,8 +281,9 @@ with st.expander("A few things to know"):
         "- It uses the latest daily closing price Yahoo Finance provides. It may be delayed.\n"
         "- It does not read every company announcement or know what will happen tomorrow.\n"
         "- It does not connect to Wealthsimple or place orders. You make any trade yourself.\n"
-        "- It estimates fractional shares so expensive stocks can still fit your dollar limit. Wealthsimple only allows fractions on eligible stocks, so check the order screen before buying.\n"
+        "- It uses whole shares only. If one whole share exceeds your position or risk limit, the stock is marked SKIP.\n"
+        "- The dashboard reruns every 30 seconds, but the underlying daily price data is cached for up to 15 minutes and is not a live quote.\n"
         "- The stop and target are estimates, not guaranteed prices."
     )
 
-st.caption("For research and learning. A BUY CANDIDATE can still lose money. Check the current quote and company news in Wealthsimple before placing an order.")
+st.caption("For research and learning. A BUY CANDIDATE can still lose money. Check the current quote, order eligibility, and company news in Wealthsimple before placing an order.")
