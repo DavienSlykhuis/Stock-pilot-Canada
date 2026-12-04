@@ -1,7 +1,7 @@
 """
-STOCK PILOT — Canadian stock signal dashboard
-Educational research tool. It does NOT place trades.
-Market data: Yahoo Finance via yfinance; data may be delayed or unavailable.
+STOCK PILOT — simple Canadian stock scanner
+Research tool only. It does not connect to Wealthsimple or place trades.
+Prices come from Yahoo Finance and may be delayed or incomplete.
 """
 
 import math
@@ -15,280 +15,260 @@ st.set_page_config(page_title="STOCK PILOT", page_icon="📈", layout="wide")
 
 UNIVERSE = {
     "Energy": ["CNQ.TO", "SU.TO", "CVE.TO", "IMO.TO", "WCP.TO"],
-    "Banking": ["RY.TO", "TD.TO", "BNS.TO", "BMO.TO", "CM.TO"],
+    "Banks": ["RY.TO", "TD.TO", "BNS.TO", "BMO.TO", "CM.TO"],
     "Mining": ["AEM.TO", "ABX.TO", "FNV.TO", "WPM.TO", "TECK-B.TO"],
     "Technology": ["SHOP.TO", "CSU.TO", "GIB-A.TO", "OTEX.TO", "KXS.TO"],
 }
 
 NAMES = {
-    "CNQ.TO": "Canadian Natural Resources",
-    "SU.TO": "Suncor Energy",
-    "CVE.TO": "Cenovus Energy",
-    "IMO.TO": "Imperial Oil",
-    "WCP.TO": "Whitecap Resources",
-    "RY.TO": "Royal Bank of Canada",
-    "TD.TO": "Toronto-Dominion Bank",
-    "BNS.TO": "Bank of Nova Scotia",
-    "BMO.TO": "Bank of Montreal",
-    "CM.TO": "CIBC",
-    "AEM.TO": "Agnico Eagle Mines",
-    "ABX.TO": "Barrick Mining",
-    "FNV.TO": "Franco-Nevada",
-    "WPM.TO": "Wheaton Precious Metals",
-    "TECK-B.TO": "Teck Resources",
-    "SHOP.TO": "Shopify",
-    "CSU.TO": "Constellation Software",
-    "GIB-A.TO": "CGI",
-    "OTEX.TO": "OpenText",
-    "KXS.TO": "Kinaxis",
+    "CNQ.TO": "Canadian Natural Resources", "SU.TO": "Suncor Energy",
+    "CVE.TO": "Cenovus Energy", "IMO.TO": "Imperial Oil",
+    "WCP.TO": "Whitecap Resources", "RY.TO": "Royal Bank of Canada",
+    "TD.TO": "Toronto-Dominion Bank", "BNS.TO": "Bank of Nova Scotia",
+    "BMO.TO": "Bank of Montreal", "CM.TO": "CIBC",
+    "AEM.TO": "Agnico Eagle Mines", "ABX.TO": "Barrick Mining",
+    "FNV.TO": "Franco-Nevada", "WPM.TO": "Wheaton Precious Metals",
+    "TECK-B.TO": "Teck Resources", "SHOP.TO": "Shopify",
+    "CSU.TO": "Constellation Software", "GIB-A.TO": "CGI",
+    "OTEX.TO": "OpenText", "KXS.TO": "Kinaxis",
 }
 
-SECTOR_EMOJI = {"Energy": "🛢️", "Banking": "🏦", "Mining": "⛏️", "Technology": "💻"}
+ACTION_ORDER = {"BUY CANDIDATE": 0, "WAIT": 1, "SELL CHECK": 2, "SKIP": 3}
 
 
 def rsi(series, period=14):
-    delta = series.diff()
-    gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False).mean()
-    rs = gain / loss.replace(0, float("nan"))
-    return 100 - (100 / (1 + rs))
+    change = series.diff()
+    up = change.clip(lower=0).ewm(alpha=1 / period, adjust=False).mean()
+    down = (-change.clip(upper=0)).ewm(alpha=1 / period, adjust=False).mean()
+    relative = up / down.replace(0, float("nan"))
+    return 100 - (100 / (1 + relative))
 
 
 @st.cache_data(ttl=900, show_spinner=False)
-def fetch_history(tickers):
+def get_prices(tickers):
     raw = yf.download(
-        tickers=list(tickers),
-        period="9mo",
-        interval="1d",
-        auto_adjust=True,
-        group_by="ticker",
-        progress=False,
-        threads=True,
+        tickers=list(tickers), period="9mo", interval="1d",
+        auto_adjust=True, group_by="ticker", progress=False, threads=True
     )
-    result = {}
+    found = {}
     if raw is None or raw.empty:
-        return result
+        return found
     for ticker in tickers:
         try:
-            if isinstance(raw.columns, pd.MultiIndex):
-                frame = raw[ticker].copy()
-            else:
-                frame = raw.copy()
+            frame = raw[ticker].copy() if isinstance(raw.columns, pd.MultiIndex) else raw.copy()
             frame = frame.dropna(subset=["Close"])
             if len(frame) >= 55:
-                result[ticker] = frame
+                found[ticker] = frame
         except Exception:
             continue
-    return result
+    return found
 
 
-def analyze(ticker, frame, capital, max_position_pct, risk_pct):
+def check_stock(ticker, frame, cash, max_position_pct, risk_pct):
     close = frame["Close"].dropna()
     volume = frame["Volume"].fillna(0)
     if len(close) < 55:
         return None
 
-    sma20 = close.rolling(20).mean()
-    sma50 = close.rolling(50).mean()
-    r = rsi(close)
-    ema12 = close.ewm(span=12, adjust=False).mean()
-    ema26 = close.ewm(span=26, adjust=False).mean()
-    macd = ema12 - ema26
-    signal_line = macd.ewm(span=9, adjust=False).mean()
-    atr = pd.concat(
-        [
-            frame["High"] - frame["Low"],
-            (frame["High"] - close.shift()).abs(),
-            (frame["Low"] - close.shift()).abs(),
-        ],
-        axis=1,
-    ).max(axis=1).rolling(14).mean()
+    average_20 = close.rolling(20).mean()
+    average_50 = close.rolling(50).mean()
+    momentum = rsi(close)
+    fast_line = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
+    slow_line = fast_line.ewm(span=9, adjust=False).mean()
+
+    true_range = pd.concat([
+        frame["High"] - frame["Low"],
+        (frame["High"] - close.shift()).abs(),
+        (frame["Low"] - close.shift()).abs()
+    ], axis=1).max(axis=1)
+    average_move = true_range.rolling(14).mean()
 
     price = float(close.iloc[-1])
-    s20 = float(sma20.iloc[-1])
-    s50 = float(sma50.iloc[-1])
-    rsi_now = float(r.iloc[-1])
-    macd_now = float(macd.iloc[-1])
-    macd_signal = float(signal_line.iloc[-1])
-    atr_now = float(atr.iloc[-1]) if pd.notna(atr.iloc[-1]) else price * 0.03
-    avg_vol = float(volume.rolling(20).mean().iloc[-1])
-    vol_now = float(volume.iloc[-1])
-    vol_ratio = vol_now / avg_vol if avg_vol > 0 else 0
+    avg20 = float(average_20.iloc[-1])
+    avg50 = float(average_50.iloc[-1])
+    rsi_now = float(momentum.iloc[-1])
+    fast_now = float(fast_line.iloc[-1])
+    slow_now = float(slow_line.iloc[-1])
+    move = float(average_move.iloc[-1]) if pd.notna(average_move.iloc[-1]) else price * 0.03
+    average_volume = float(volume.rolling(20).mean().iloc[-1])
+    today_volume = float(volume.iloc[-1])
+    volume_ratio = today_volume / average_volume if average_volume > 0 else 0
 
-    score = 0
-    reasons = []
-    if price > s20:
-        score += 1
-        reasons.append("Price above 20-day average")
-    if s20 > s50:
-        score += 1
-        reasons.append("20-day trend above 50-day trend")
-    if macd_now > macd_signal:
-        score += 1
-        reasons.append("MACD bullish")
-    if 45 <= rsi_now <= 68:
-        score += 1
-        reasons.append("RSI in constructive range")
-    if vol_ratio >= 1.0:
-        score += 1
-        reasons.append("Volume at/above 20-day average")
+    checks = []
+    checks.append(("Price is above its recent average", price > avg20))
+    checks.append(("Recent trend is moving up", avg20 > avg50))
+    checks.append(("Price momentum is positive", fast_now > slow_now))
+    checks.append(("Price is not running too hot", 45 <= rsi_now <= 68))
+    checks.append(("Trading activity is normal or stronger", volume_ratio >= 1.0))
+    score = sum(1 for _, passed in checks if passed)
 
-    if price < s20 and macd_now < macd_signal:
-        action = "SELL / REVIEW"
-    elif score >= 4 and price > s50 and rsi_now < 70:
-        action = "BUY WATCH"
+    if price < avg20 and fast_now < slow_now:
+        action = "SELL CHECK"
+        meaning = "The price is weakening. If you own it, review whether to sell."
+    elif score >= 4 and price > avg50 and rsi_now < 70:
+        action = "BUY CANDIDATE"
+        meaning = "It passed most of the checks. It is worth a closer look before buying."
     elif score <= 1:
-        action = "AVOID / REVIEW"
+        action = "SKIP"
+        meaning = "Too many checks are failing. Leave it alone for now."
     else:
-        action = "HOLD / WATCH"
+        action = "WAIT"
+        meaning = "Not strong enough yet. Wait and check again later."
 
-    stop = max(0.01, price - (2 * atr_now))
-    target = price + (3 * atr_now)
-    risk_budget = capital * (risk_pct / 100)
-    max_dollars = capital * (max_position_pct / 100)
-    risk_per_share = max(price - stop, 0.01)
-    shares_by_risk = math.floor(risk_budget / risk_per_share)
-    shares_by_cap = math.floor(max_dollars / price)
-    suggested_shares = max(0, min(shares_by_risk, shares_by_cap))
-    suggested_value = suggested_shares * price
+    stop_price = max(0.01, price - (2 * move))
+    target_price = price + (3 * move)
+    risk_dollars = cash * (risk_pct / 100)
+    max_dollars = cash * (max_position_pct / 100)
+    risk_per_share = max(price - stop_price, 0.01)
+    shares_for_risk = math.floor(risk_dollars / risk_per_share)
+    shares_for_budget = math.floor(max_dollars / price)
+    shares = max(0, min(shares_for_risk, shares_for_budget))
 
+    if shares == 0:
+        affordability = "No whole share fits"
+    else:
+        affordability = f"{shares} share" + ("" if shares == 1 else "s")
+
+    simple_checks = [("✓ " if passed else "✗ ") + label for label, passed in checks]
     return {
         "Ticker": ticker,
-        "Company": NAMES.get(ticker, ticker),
-        "Price (CAD)": price,
-        "Signal": action,
-        "Score / 5": score,
-        "RSI (14)": rsi_now,
-        "Volume vs avg": vol_ratio,
-        "Stop reference": stop,
-        "Target reference": target,
-        "Shares (whole)": suggested_shares,
-        "Position value (CAD)": suggested_value,
-        "Reasons": "; ".join(reasons) if reasons else "Few bullish conditions",
+        "Stock": NAMES.get(ticker, ticker),
+        "Sector": next((sector for sector, symbols in UNIVERSE.items() if ticker in symbols), ""),
+        "Price": price,
+        "Action": action,
+        "Checks passed": f"{score}/5",
+        "Shares": shares,
+        "Share estimate": affordability,
+        "Stop": stop_price,
+        "Target": target_price,
+        "Position cost": shares * price,
+        "Meaning": meaning,
+        "Checks": simple_checks,
     }
 
 
 st.title("📈 STOCK PILOT")
-st.caption("Canadian stock signal dashboard • TSX-listed watchlist • CAD • Research only — no orders are placed")
+st.caption("Your simple Canadian stock scanner • TSX stocks • Canadian dollars")
 
 with st.sidebar:
-    st.header("Trading settings")
-    capital = st.number_input("Starting capital (CAD)", min_value=100.0, value=500.0, step=50.0)
-    risk_profile = st.selectbox("Risk profile", ["Low", "Medium", "High"], index=1)
-    max_position_pct = st.slider("Maximum position per stock", 5, 40, 20, 5)
-    risk_pct = {"Low": 0.5, "Medium": 1.0, "High": 1.5}[risk_profile]
-    st.caption(f"Risk budget: {risk_pct:.1f}% of account per trade idea. Position cap is separate.")
-    selected_sectors = st.multiselect(
-        "Sectors to scan",
-        list(UNIVERSE.keys()),
-        default=["Energy", "Banking", "Mining", "Technology"],
-    )
-    st.divider()
-    st.caption("Data provider: Yahoo Finance through yfinance. Quotes are not guaranteed real-time.")
-    refresh = st.button("Refresh market data", use_container_width=True)
+    st.header("Your money")
+    cash = st.number_input("How much money do you have? (CAD)", min_value=100.0, value=500.0, step=50.0)
+    max_position_pct = st.slider("Most to put into one stock", 5, 40, 20, 5)
+    risk_choice = st.selectbox("How cautious should it be?", ["Careful", "Balanced", "Aggressive"], index=1)
+    risk_pct = {"Careful": 0.5, "Balanced": 1.0, "Aggressive": 1.5}[risk_choice]
+    sectors = st.multiselect("Stocks to check", list(UNIVERSE.keys()), default=list(UNIVERSE.keys()))
+    refresh = st.button("Check stocks again", use_container_width=True)
+    st.caption("The scanner checks daily prices. It does not watch prices minute by minute.")
 
 if refresh:
     st.cache_data.clear()
 
-tickers = [ticker for sector in selected_sectors for ticker in UNIVERSE[sector]]
+tickers = [ticker for sector in sectors for ticker in UNIVERSE[sector]]
 if not tickers:
-    st.info("Choose at least one sector in the sidebar.")
+    st.info("Choose at least one group of stocks in the menu.")
     st.stop()
 
-col1, col2, col3, col4 = st.columns(4)
-col1.metric("Starting capital", f"${capital:,.2f} CAD")
-col2.metric("Max position", f"${capital * max_position_pct / 100:,.2f} CAD")
-col3.metric("Risk budget / idea", f"${capital * risk_pct / 100:,.2f} CAD")
-col4.metric("Stocks in scan", len(tickers))
-
-st.info(
-    "Signals are screening prompts, not personalized instructions or guaranteed predictions. "
-    "Check the quote, spread, company news and order details in Wealthsimple before deciding."
-)
-
-with st.spinner("Downloading recent daily price history..."):
-    history = fetch_history(tuple(tickers))
+with st.spinner("Checking the latest available daily prices..."):
+    history = get_prices(tuple(tickers))
 
 rows = []
 for ticker, frame in history.items():
-    sector = next((s for s, names in UNIVERSE.items() if ticker in names), "Other")
-    item = analyze(ticker, frame, capital, max_position_pct, risk_pct)
-    if item:
-        item["Sector"] = sector
-        rows.append(item)
+    result = check_stock(ticker, frame, cash, max_position_pct, risk_pct)
+    if result:
+        rows.append(result)
 
 if not rows:
-    st.error("No usable price history was returned. Try refreshing later or check your internet connection.")
+    st.error("No stock prices came back. Tap 'Check stocks again' or try later.")
     st.stop()
 
 data = pd.DataFrame(rows)
-data["Signal order"] = data["Signal"].map(
-    {"BUY WATCH": 0, "HOLD / WATCH": 1, "SELL / REVIEW": 2, "AVOID / REVIEW": 3}
-)
-data = data.sort_values(["Signal order", "Score / 5"], ascending=[True, False])
+data["Sort"] = data["Action"].map(ACTION_ORDER)
+data = data.sort_values(["Sort", "Checks passed"], ascending=[True, False]).reset_index(drop=True)
 
-st.subheader("Market scan")
-display = data[
-    ["Ticker", "Company", "Sector", "Price (CAD)", "Signal", "Score / 5", "RSI (14)", "Volume vs avg"]
-].copy()
+buy_count = int((data["Action"] == "BUY CANDIDATE").sum())
+c1, c2, c3 = st.columns(3)
+c1.metric("Money in your account", f"${cash:,.0f} CAD")
+c2.metric("Limit for one stock", f"${cash * max_position_pct / 100:,.0f} CAD")
+c3.metric("Stocks worth a closer look", buy_count)
+
+st.divider()
+st.subheader("What should I look at?")
+if buy_count:
+    st.success(f"{buy_count} stock(s) passed most of the checks. Start with the first one below.")
+else:
+    st.info("Nothing passed enough checks today. That's okay. Don't force a buy. Check again later.")
+
+simple_table = data[["Stock", "Ticker", "Price", "Action", "Checks passed", "Share estimate"]].copy()
 st.dataframe(
-    display.style.format(
-        {
-            "Price (CAD)": "${:.2f}",
-            "RSI (14)": "{:.1f}",
-            "Volume vs avg": "{:.2f}x",
-        }
-    ),
+    simple_table.style.format({"Price": "${:.2f}"}),
     use_container_width=True,
     hide_index=True,
+    column_config={
+        "Stock": "Company",
+        "Ticker": "Code",
+        "Price": "Latest close",
+        "Action": "What to do",
+        "Checks passed": "Checks passed",
+        "Share estimate": "What fits your limit",
+    },
 )
 
-st.subheader("Trade planning details")
+st.caption("BUY CANDIDATE means 'look closer', not 'buy automatically'. WAIT means wait. SELL CHECK means review a stock you already own. SKIP means leave it alone.")
+
+st.divider()
+st.subheader("Look at one stock")
 choice = st.selectbox(
-    "Select a stock to inspect",
+    "Choose a company",
     data["Ticker"].tolist(),
-    format_func=lambda t: f"{t} — {NAMES.get(t, t)}",
+    format_func=lambda symbol: f"{NAMES.get(symbol, symbol)} ({symbol})"
 )
-selected = data[data["Ticker"] == choice].iloc[0]
-a, b, c = st.columns(3)
-a.metric("Latest daily close", f"${selected['Price (CAD)']:.2f} CAD")
-b.metric("Signal", selected["Signal"])
-c.metric("Technical score", f"{int(selected['Score / 5'])}/5")
+picked = data[data["Ticker"] == choice].iloc[0]
 
-d, e, f = st.columns(3)
-d.metric("Stop reference", f"${selected['Stop reference']:.2f}")
-e.metric("Target reference", f"${selected['Target reference']:.2f}")
-f.metric("Whole-share estimate", f"{int(selected['Shares (whole)'])} shares")
+st.markdown(f"### {picked['Stock']}")
+action = picked["Action"]
+if action == "BUY CANDIDATE":
+    st.success(f"**{action}** — {picked['Meaning']}")
+elif action == "WAIT":
+    st.info(f"**{action}** — {picked['Meaning']}")
+else:
+    st.warning(f"**{action}** — {picked['Meaning']}")
 
-st.write("**Why it scored this way**")
-st.write(selected["Reasons"])
-st.caption(
-    f"Estimated position value: ${selected['Position value (CAD)']:.2f}. "
-    "Share estimate uses whole shares and the selected account-risk budget; actual fills, fees, "
-    "gaps and slippage can make realized risk higher. Stop/target references are ATR-based "
-    "illustrations, not guaranteed execution prices."
-)
+p1, p2, p3 = st.columns(3)
+p1.metric("Latest closing price", f"${picked['Price']:.2f} CAD")
+p2.metric("Checks passed", picked["Checks passed"])
+p3.metric("Shares that fit", str(int(picked["Shares"])))
 
-st.subheader("Price history")
-frame = history[choice]
-st.line_chart(frame["Close"].tail(90), height=260)
-st.caption(
-    "Daily adjusted closing prices. The dashboard refreshes cached data every 15 minutes; "
-    "that cache interval does not mean the underlying feed is real-time."
-)
+if int(picked["Shares"]) == 0:
+    st.warning(
+        f"One full share costs more than your ${cash * max_position_pct / 100:,.0f} limit, "
+        "or it does not fit the amount you are willing to risk. Skip it at this account size."
+    )
+else:
+    st.write(f"Estimated cost for {int(picked['Shares'])} share(s): **${picked['Position cost']:.2f} CAD**")
 
-st.subheader("Risk rules")
-st.markdown(
-    f"""
-    - Starting balance: **${capital:,.2f} CAD**
-    - Maximum allocation to one stock: **{max_position_pct}% (${capital * max_position_pct / 100:,.2f})**
-    - Risk budget per idea: **{risk_pct:.1f}% (${capital * risk_pct / 100:,.2f}) of account value**
-    - No leverage, options, short selling or automatic order placement.
-    - Avoid thinly traded stocks; this initial watchlist focuses on established TSX listings.
-    """
-)
+st.markdown("#### Prices to keep an eye on")
+q1, q2, q3 = st.columns(3)
+q1.metric("Price to check before buying", f"${picked['Price']:.2f}")
+q2.metric("If it falls to", f"${picked['Stop']:.2f}")
+q3.metric("Possible target", f"${picked['Target']:.2f}")
+st.caption("The last two prices are rough guideposts based on recent price movement. They are not promises or guaranteed sell prices.")
 
-st.caption(
-    "Built as an educational screening tool, not financial advice. Past performance and technical "
-    "signals do not predict future returns. Confirm all data and decisions independently."
-)
+st.markdown("#### Why did it get this result?")
+for line in picked["Checks"]:
+    st.write(line)
+
+st.subheader("Price over the last 3 months")
+st.line_chart(history[choice]["Close"].tail(65), height=220)
+
+st.divider()
+with st.expander("A few things to know"):
+    st.write(
+        "- The scanner checks five simple things about a stock's recent price movement.\n"
+        "- It uses the latest daily closing price Yahoo Finance provides. It may be delayed.\n"
+        "- It does not read every company announcement or know what will happen tomorrow.\n"
+        "- It does not connect to Wealthsimple or place orders. You make any trade yourself.\n"
+        "- It only counts whole shares. If Wealthsimple offers fractional shares for a stock, the app may show zero even though a fraction could be bought.\n"
+        "- The stop and target are estimates, not guaranteed prices."
+    )
+
+st.caption("For research and learning. A BUY CANDIDATE can still lose money. Check the current quote and company news in Wealthsimple before placing an order.")
